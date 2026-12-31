@@ -172,7 +172,10 @@ def complete_openwrt_patch_stack():
         if origin.exists():shutil.copytree(origin,tree,dirs_exist_ok=True,symlinks=True)
     for path in ['generic/backport-6.12','generic/pending-6.12','generic/hack-6.12','mediatek/patches-6.12']:
         run(['sh',ow/'scripts/patch-kernel.sh',tree,ow/'target/linux'/path,'*.patch'],BUILD)
-    for name in ['bcm-fullcone-6.12-experimental.patch','mt7987-wed-kernel.patch']:
+    # The PPE port is based on OpenWrt's pending 736 series, present here
+    # in the complete tree, not in the isolated WED compile above.
+    for name in ['bcm-fullcone-6.12-experimental.patch', 'mt7987-ppe-cache.patch',
+                 'mt7987-wed-kernel.patch']:
         run(['git','apply','--reverse','--check',HERE/name],tree)
     shutil.copyfile(kernel/'.config',tree/'.config')
     flags=['ARCH=arm64','CROSS_COMPILE=aarch64-linux-gnu-']

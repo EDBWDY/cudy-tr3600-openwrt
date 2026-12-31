@@ -2,6 +2,7 @@
 """Fail the build if the deliverables do not contain the requested features."""
 import hashlib
 import json
+import lzma
 import shutil
 import subprocess
 import tarfile
@@ -10,6 +11,7 @@ from pathlib import Path
 from feature_requirements import requested_packages, verify_dnsmasq_nftset
 from privacy_audit import audit_source, audit_image
 from image_extraction import extract_for_audit
+from kernel_audit import fit_properties
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / 'openwrt'
@@ -182,6 +184,7 @@ if installed_port != compiled_port or installed_port['hardware_runtime_verified'
     raise RuntimeError('Acceleration port provenance or physical verification claim differs')
 reviewed_patches = {
     'target/linux/generic/hack-6.12/9998-tr3600-fullcone.patch': 'bcm-fullcone-6.12-experimental.patch',
+    'target/linux/mediatek/patches-6.12/9997-tr3600-ppe-cache.patch': 'mt7987-ppe-cache.patch',
     'target/linux/mediatek/patches-6.12/9998-tr3600-wed.patch': 'mt7987-wed-kernel.patch',
     'package/kernel/mt76/patches/9998-tr3600-wed.patch': 'mt7987-wed-mt76.patch',
 }
@@ -189,6 +192,21 @@ expected_patches = {path: hashlib.sha256((ROOT / 'experiments/turboacc' / name).
                     for path, name in reviewed_patches.items()}
 if installed_port['patches'] != expected_patches:
     raise RuntimeError('Installed acceleration patch hashes differ from reviewed source')
+for relative, digest in expected_patches.items():
+    if hashlib.sha256((SRC / relative).read_bytes()).hexdigest() != digest:
+        raise RuntimeError('Build tree contains a different acceleration patch: ' + relative)
+# The Filogic Ethernet driver is built in. Check the shipped kernel as well
+# as the manifest, which could otherwise accompany an old incremental build.
+with tarfile.open(image) as archive:
+    with archive.extractfile(prefix + 'kernel') as source:
+        fit = fit_properties(source.read())
+if fit[('/images/kernel-1', 'compression')] != b'lzma\0':
+    raise RuntimeError('Unexpected TR3600 kernel compression')
+kernel_bytes = lzma.decompress(fit[('/images/kernel-1', 'data')])
+for marker in (b'MT7987 PPE cache idle timeout', b'MT7987 PPE line 0 timeout'):
+    if marker not in kernel_bytes:
+        raise RuntimeError('MT7987 PPE cache protection missing from sysupgrade kernel')
+del kernel_bytes, fit
 for module, markers in {
     'nf_conntrack.ko': [b'nf_conntrack_nat_mode', b'nf_conntrack_nat_tcp'],
     'nf_nat.ko': [b'BCM-NAT-TCP'],
@@ -235,6 +253,7 @@ verification = {
     'image_sha256': hashlib.sha256(image.read_bytes()).hexdigest(),
     'installed_files_checked': required_files, 'required_modules_checked': required_modules,
     'acceleration_patches': expected_patches,
+    'mt7987_ppe_cache': 'Patch hashes and both timeout paths found in sysupgrade kernel. Hardware behavior untested.',
     'tcp_cone_nat': 'kernel sysctl and helper present; default disabled; physical forwarding not established by image inspection',
     'validation': 'Archive, metadata, device manifest, installed plugin/core files and USB modules checked; not yet flashed or runtime tested.'
 }

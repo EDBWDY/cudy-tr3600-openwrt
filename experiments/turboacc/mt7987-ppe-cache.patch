@@ -1,0 +1,295 @@
+Subject: [PATCH] net: mediatek: quiesce the MT7987 PPE and lock cache line zero
+
+Port the reserved tag write and invalidation sequence from Bo-Cun Chen's
+MediaTek 999-ppe-14 (e8459c5c395d2b504bab2e7af585fc054d4b117c) to the
+TR3600 OpenWrt 6.12.94 tree after generic 736-03 through 736-05.
+Source: mediatek/mtk-openwrt-feeds at c24f2ab0213a1356a4c9d6aade0142c32e44f1e1
+25.12/files/target/linux/mediatek/patches-6.12/999-ppe-14-mtk_ppe-add-PPE-cache-preserved-line-lock.patch
+
+Include Brien Oberstein's MIB-before-bind fix from Linux commit
+6ed628e598a2177a09d1b733c913cece95d5fc11. Keep OpenWrt's accounting
+reset and avoid whole-cache flushes when binding a new MT7987 flow.
+
+The TR3600 adaptation only programs the MT7987 tag. Enable the cache
+after the PPE and CPU ports, serialize operations per PPE and bound the
+atomic wait. Leave the cache off on timeout until the next PPE start.
+An idle timeout must not pulse CLEAR. Do not change WMM/TID or WED.
+
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe.c b/drivers/net/ethernet/mediatek/mtk_ppe.c
+index ca18dd7..19b9c9f 100644
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -4,6 +4,7 @@
+ #include <linux/kernel.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/of.h>
+ #include <linux/etherdevice.h>
+ #include <linux/platform_device.h>
+ #include <linux/if_ether.h>
+@@ -141,16 +142,109 @@ struct mtk_foe_accounting *mtk_ppe_mib_entry_read(struct mtk_ppe *ppe, u16 index
+ 	return acct;
+ }
+ 
+-static void mtk_ppe_cache_clear(struct mtk_ppe *ppe)
++static void mtk_ppe_cache_invalidate(struct mtk_ppe *ppe)
+ {
+ 	ppe_set(ppe, MTK_PPE_CACHE_CTL, MTK_PPE_CACHE_CTL_CLEAR);
+ 	ppe_clear(ppe, MTK_PPE_CACHE_CTL, MTK_PPE_CACHE_CTL_CLEAR);
+ }
+ 
++static bool mtk_ppe_cache_idle(struct mtk_ppe *ppe)
++{
++	int retry, i;
++
++	/* One idle sample can fall between two cache accesses. */
++	for (retry = 0; retry < 10; retry++) {
++		for (i = 0; i < 3; i++)
++			if (ppe_r32(ppe, MTK_PPE_CACHE_DBG) & MTK_PPE_CACHE_DBG_BUSY)
++				break;
++		if (i == 3)
++			return true;
++		udelay(10);
++	}
++
++	return false;
++}
++
++static int mtk_ppe_cache_lock_line_zero(struct mtk_ppe *ppe)
++{
++	u32 val;
++
++	/* The MT7987 tag must be outside the 16K entry FOE table. */
++	ppe_m32(ppe, MTK_PPE_CACHE_RW,
++		MTK_PPE_CACHE_RW_LINE | MTK_PPE_CACHE_RW_OFFSET,
++		FIELD_PREP(MTK_PPE_CACHE_RW_OFFSET, MTK_PPE_CACHE_OFFSET_TAG));
++	ppe_clear(ppe, MTK_PPE_CACHE_CTL, MTK_PPE_CACHE_CTL_DATA_SEL);
++	ppe_w32(ppe, MTK_PPE_CACHE_WDATA,
++		FIELD_PREP(MTK_PPE_CACHE_WDATA_TAG, 0x7fff) |
++		FIELD_PREP(MTK_PPE_CACHE_WDATA_STATE, MTK_PPE_CACHE_STATE_LOCKED));
++	ppe_m32(ppe, MTK_PPE_CACHE_CTL, MTK_PPE_CACHE_CTL_CMD,
++		FIELD_PREP(MTK_PPE_CACHE_CTL_CMD, MTK_PPE_CACHE_CMD_WRITE));
++	ppe_set(ppe, MTK_PPE_CACHE_CTL, MTK_PPE_CACHE_CTL_REQ);
++
++	/* This path can run under ppe_lock with bottom halves disabled. */
++	return readl_poll_timeout_atomic(ppe->base + MTK_PPE_CACHE_CTL, val,
++					 !(val & MTK_PPE_CACHE_CTL_REQ), 1, 1000);
++}
++
++static void mtk_ppe_cache_reset(struct mtk_ppe *ppe, bool starting)
++{
++	static const u32 keep = MTK_PPE_ALERT_TCP_FIN_RST_SYN |
++				MTK_PPE_MD_TOAP_BYP_CRSN0 |
++				MTK_PPE_MD_TOAP_BYP_CRSN1 |
++				MTK_PPE_MD_TOAP_BYP_CRSN2 |
++				MTK_PPE_FLOW_CFG_IP_PROTO_BLACKLIST |
++				MTK_PPE_FLOW_CFG_IP4_NAT_FRAG |
++				MTK_PPE_FLOW_CFG_IP4_HASH_GRE_KEY |
++				MTK_PPE_FLOW_CFG_IP6_HASH_GRE_KEY |
++				MTK_PPE_FLOW_CFG_CS0_RM_ALL_IP6_IP_EN |
++				MTK_PPE_FLOW_CFG_L2_HASH_ETH |
++				MTK_PPE_FLOW_CFG_L2_HASH_VID;
++	u32 flow, scan;
++
++	spin_lock_bh(&ppe->cache_lock);
++	if (!starting && !(ppe_r32(ppe, MTK_PPE_CACHE_CTL) & MTK_PPE_CACHE_CTL_EN))
++		goto unlock;
++
++	flow = ppe_r32(ppe, MTK_PPE_FLOW_CFG);
++	ppe_w32(ppe, MTK_PPE_FLOW_CFG, flow & keep);
++	udelay(100);
++	if (!mtk_ppe_cache_idle(ppe)) {
++		/* Avoid both a live clear and reuse of a stale bound entry. */
++		ppe_clear(ppe, MTK_PPE_CACHE_CTL, MTK_PPE_CACHE_CTL_EN);
++		dev_warn_ratelimited(ppe->dev, "MT7987 PPE cache idle timeout, cache disabled\n");
++		goto restore_flow;
++	}
++
++	scan = ppe_r32(ppe, MTK_PPE_TB_CFG) & MTK_PPE_TB_CFG_SCAN_MODE;
++	ppe_clear(ppe, MTK_PPE_TB_CFG, MTK_PPE_TB_CFG_SCAN_MODE);
++	ppe_clear(ppe, MTK_PPE_CACHE_CTL, MTK_PPE_CACHE_CTL_EN);
++	mtk_ppe_cache_invalidate(ppe);
++	/* Each invalidation releases the reserved line. */
++	if (mtk_ppe_cache_lock_line_zero(ppe))
++		dev_warn_ratelimited(ppe->dev, "MT7987 PPE line 0 timeout, cache disabled\n");
++	else
++		ppe_set(ppe, MTK_PPE_CACHE_CTL, MTK_PPE_CACHE_CTL_EN);
++	ppe_m32(ppe, MTK_PPE_TB_CFG, MTK_PPE_TB_CFG_SCAN_MODE, scan);
++restore_flow:
++	ppe_w32(ppe, MTK_PPE_FLOW_CFG, flow);
++unlock:
++	spin_unlock_bh(&ppe->cache_lock);
++}
++
+ static void mtk_ppe_cache_enable(struct mtk_ppe *ppe, bool enable)
+ {
+-	mtk_ppe_cache_clear(ppe);
++	if (ppe->reserve_cache_line) {
++		if (enable) {
++			mtk_ppe_cache_reset(ppe, true);
++		} else {
++			spin_lock_bh(&ppe->cache_lock);
++			ppe_clear(ppe, MTK_PPE_CACHE_CTL, MTK_PPE_CACHE_CTL_EN);
++			spin_unlock_bh(&ppe->cache_lock);
++		}
++		return;
++	}
+ 
++	mtk_ppe_cache_invalidate(ppe);
+ 	ppe_m32(ppe, MTK_PPE_CACHE_CTL, MTK_PPE_CACHE_CTL_EN,
+ 		enable * MTK_PPE_CACHE_CTL_EN);
+ }
+@@ -531,11 +625,15 @@ __mtk_foe_entry_clear(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
+ 
+ 	if (entry->hash != 0xffff && set_state) {
+ 		struct mtk_foe_entry *hwe = mtk_foe_get_entry(ppe, entry->hash);
++		u32 state = FIELD_GET(MTK_FOE_IB1_STATE, hwe->ib1);
+ 
+ 		hwe->ib1 &= ~MTK_FOE_IB1_STATE;
+ 		hwe->ib1 |= FIELD_PREP(MTK_FOE_IB1_STATE, MTK_FOE_STATE_INVALID);
+ 		dma_wmb();
+-		mtk_ppe_cache_clear(ppe);
++		if (!ppe->reserve_cache_line)
++			mtk_ppe_cache_invalidate(ppe);
++		else if (state == MTK_FOE_STATE_BIND)
++			mtk_ppe_cache_reset(ppe, false);
+ 	}
+ 	entry->hash = 0xffff;
+ 
+@@ -670,19 +768,19 @@ __mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_foe_entry *entry,
+ 					 timestamp);
+ 	}
+ 
+-	hwe = mtk_foe_get_entry(ppe, hash);
+-	memcpy(&hwe->data, &entry->data, eth->soc->foe_entry_size - sizeof(hwe->ib1));
+-	wmb();
+-	hwe->ib1 = entry->ib1;
+-
+ 	if (ppe->accounting) {
+ 		if (mtk_is_netsys_v2_or_greater(eth))
+ 			val = MTK_FOE_IB2_MIB_CNT_V2;
+ 		else
+ 			val = MTK_FOE_IB2_MIB_CNT;
+-		*mtk_foe_entry_ib2(eth, hwe) |= val;
++		*mtk_foe_entry_ib2(eth, entry) |= val;
+ 	}
+ 
++	hwe = mtk_foe_get_entry(ppe, hash);
++	memcpy(&hwe->data, &entry->data, eth->soc->foe_entry_size - sizeof(hwe->ib1));
++	/* Publish all fields, including MIB counting, before the BIND bit. */
++	wmb();
++	hwe->ib1 = entry->ib1;
+ 	dma_wmb();
+ 
+ 	acct = mtk_ppe_mib_entry_read(ppe, hash);
+@@ -691,7 +789,8 @@ __mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_foe_entry *entry,
+ 		acct->bytes = 0;
+ 	}
+ 
+-	mtk_ppe_cache_clear(ppe);
++	if (!ppe->reserve_cache_line)
++		mtk_ppe_cache_invalidate(ppe);
+ }
+ 
+ void mtk_foe_entry_clear(struct mtk_ppe *ppe, struct mtk_flow_entry *entry)
+@@ -907,6 +1006,9 @@ struct mtk_ppe *mtk_ppe_init(struct mtk_eth *eth, void __iomem *base, int index)
+ 	ppe->dev = dev;
+ 	ppe->version = eth->soc->offload_version;
+ 	ppe->accounting = accounting;
++	ppe->reserve_cache_line = of_device_is_compatible(dev->of_node,
++							  "mediatek,mt7987-eth");
++	spin_lock_init(&ppe->cache_lock);
+ 
+ 	foe = dmam_alloc_coherent(ppe->dev,
+ 				  MTK_PPE_ENTRIES * soc->foe_entry_size,
+@@ -1046,7 +1148,8 @@ void mtk_ppe_start(struct mtk_ppe *ppe)
+ 	ppe_w32(ppe, MTK_PPE_IP_PROTO_CHK,
+ 		MTK_PPE_IP_PROTO_CHK_IPV4 | MTK_PPE_IP_PROTO_CHK_IPV6);
+ 
+-	mtk_ppe_cache_enable(ppe, true);
++	if (!ppe->reserve_cache_line)
++		mtk_ppe_cache_enable(ppe, true);
+ 
+ 	val = MTK_PPE_FLOW_CFG_IP6_3T_ROUTE |
+ 	      MTK_PPE_FLOW_CFG_IP6_5T_ROUTE |
+@@ -1102,6 +1205,10 @@ void mtk_ppe_start(struct mtk_ppe *ppe)
+ 		ppe_w32(ppe, MTK_PPE_SBW_CTRL, 0x7f);
+ 	}
+ 
++	/* Software tag writes require the PPE to be running. */
++	if (ppe->reserve_cache_line)
++		mtk_ppe_cache_enable(ppe, true);
++
+ 	if (ppe->accounting && ppe->mib_phys) {
+ 		ppe_w32(ppe, MTK_PPE_MIB_TB_BASE, ppe->mib_phys);
+ 		ppe_m32(ppe, MTK_PPE_MIB_CFG, MTK_PPE_MIB_CFG_EN,
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe.h b/drivers/net/ethernet/mediatek/mtk_ppe.h
+index 16a1528..a42fc4d 100644
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.h
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.h
+@@ -7,6 +7,7 @@
+ #include <linux/kernel.h>
+ #include <linux/bitfield.h>
+ #include <linux/rhashtable.h>
++#include <linux/spinlock.h>
+ 
+ #define MTK_PPE_ENTRIES_SHIFT		4
+ #define MTK_PPE_ENTRIES			(1024 << MTK_PPE_ENTRIES_SHIFT)
+@@ -329,6 +330,8 @@ struct mtk_ppe {
+ 	int version;
+ 	char dirname[5];
+ 	bool accounting;
++	bool reserve_cache_line;
++	spinlock_t cache_lock;
+ 
+ 	void *foe_table;
+ 	dma_addr_t foe_phys;
+diff --git a/drivers/net/ethernet/mediatek/mtk_ppe_regs.h b/drivers/net/ethernet/mediatek/mtk_ppe_regs.h
+index 3ce088e..91431aa 100644
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_regs.h
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_regs.h
+@@ -21,6 +21,7 @@
+ #define MTK_PPE_GLO_CFG_BUSY			BIT(31)
+ 
+ #define MTK_PPE_FLOW_CFG			0x204
++#define MTK_PPE_ALERT_TCP_FIN_RST_SYN		BIT(0)
+ #define MTK_PPE_MD_TOAP_BYP_CRSN0		BIT(1)
+ #define MTK_PPE_MD_TOAP_BYP_CRSN1		BIT(2)
+ #define MTK_PPE_MD_TOAP_BYP_CRSN2		BIT(3)
+@@ -38,6 +39,9 @@
+ #define MTK_PPE_FLOW_CFG_IP4_HASH_FLOW_LABEL	BIT(18)
+ #define MTK_PPE_FLOW_CFG_IP4_HASH_GRE_KEY	BIT(19)
+ #define MTK_PPE_FLOW_CFG_IP6_HASH_GRE_KEY	BIT(20)
++#define MTK_PPE_FLOW_CFG_CS0_RM_ALL_IP6_IP_EN	BIT(25)
++#define MTK_PPE_FLOW_CFG_L2_HASH_ETH		BIT(29)
++#define MTK_PPE_FLOW_CFG_L2_HASH_VID		BIT(30)
+ 
+ #define MTK_PPE_IP_PROTO_CHK			0x208
+ #define MTK_PPE_IP_PROTO_CHK_IPV4		GENMASK(15, 0)
+@@ -142,6 +146,18 @@ enum {
+ #define MTK_PPE_CACHE_CTL_REQ			BIT(8)
+ #define MTK_PPE_CACHE_CTL_CLEAR			BIT(9)
+ #define MTK_PPE_CACHE_CTL_CMD			GENMASK(13, 12)
++#define MTK_PPE_CACHE_CTL_DATA_SEL		GENMASK(19, 18)
++#define MTK_PPE_CACHE_CMD_WRITE			3
++
++#define MTK_PPE_CACHE_RW			0x328
++#define MTK_PPE_CACHE_RW_LINE			GENMASK(15, 0)
++#define MTK_PPE_CACHE_RW_OFFSET			GENMASK(23, 16)
++#define MTK_PPE_CACHE_OFFSET_TAG		0x1f
++
++#define MTK_PPE_CACHE_WDATA			0x32c
++#define MTK_PPE_CACHE_WDATA_TAG			GENMASK(14, 0)
++#define MTK_PPE_CACHE_WDATA_STATE		GENMASK(17, 16)
++#define MTK_PPE_CACHE_STATE_LOCKED		3
+ 
+ #define MTK_PPE_MIB_CFG				0x334
+ #define MTK_PPE_MIB_CFG_EN			BIT(0)
+@@ -171,4 +187,7 @@ enum {
+ 
+ #define MTK_PPE_SBW_CTRL			0x374
+ 
++#define MTK_PPE_CACHE_DBG			0x390
++#define MTK_PPE_CACHE_DBG_BUSY			GENMASK(3, 0)
++
+ #endif

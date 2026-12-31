@@ -27,6 +27,7 @@ def integrate(source, replace_patches=False):
         raise RuntimeError('mac80211 backports version differs')
     paths={
         'bcm-fullcone-6.12-experimental.patch':'target/linux/generic/hack-6.12/9998-tr3600-fullcone.patch',
+        'mt7987-ppe-cache.patch':'target/linux/mediatek/patches-6.12/9997-tr3600-ppe-cache.patch',
         'mt7987-wed-kernel.patch':'target/linux/mediatek/patches-6.12/9998-tr3600-wed.patch',
         'mt7987-wed-mt76.patch':'package/kernel/mt76/patches/9998-tr3600-wed.patch',
     }
