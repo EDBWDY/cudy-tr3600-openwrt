@@ -311,9 +311,13 @@ def customize_theme(package):
     # LuCI derives every module's cache key from luci.js's version query.
     for header in [*Path(package).rglob('header.ut'), *Path(package).rglob('header.htm')]:
         data=header.read_text(encoding='utf-8')
-        data = re.sub(r'(css/cascade\.css\?v=)([^"\s]+)',
-                      lambda match: match[1] + match[2].split('-')[0] + '-router-css-' + css_version,
-                      data)
+        # luci.mk substitutes PKG_VERSION after this step. Keep its entire
+        # directive intact, and append the cache key outside the directive.
+        data = re.sub(
+            r'(css/cascade\.css(?:\{#\s*\?v=PKG_VERSION\s*#\}|'
+            r'<%#\s*\?v=PKG_VERSION\s*%>|\?v=[^"\'\s]+?))'
+            r'(?:-router-css-[a-f0-9]{12})?(?=["\'])',
+            lambda match: match[1] + '-router-css-' + css_version, data)
         header.write_text(data, encoding='utf-8')
         if 'luci.js?v=' in data and '-service-controls-1' not in data:
             data,n=re.subn(r'(luci\.js\?v=)([^\"]+)(\")',r'\1\2-service-controls-1\3',data)

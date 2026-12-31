@@ -1,7 +1,7 @@
 """Refresh reviewed target-only inputs while retaining the authenticated compiler.
 
 Compiler sources, host preparation, source pins and target architecture must
-match exactly. The theme update below is an explicitly reviewed digest pair.
+match exactly. Theme changes are restricted to explicitly reviewed digest pairs.
 This is an explicit continuation operation,
 never a silent relaxation of checkpoint identity checks.
 """
@@ -15,6 +15,10 @@ REVIEWED_THEME_REFRESH = (
     '3432f2ed84a91066979a838f1e32f3e0429c9be0fc9f7cd8c8cf832041e40806',
     'f49e6516e487dd89327158cc30b5a8636dbcd1a83e8216e1484d6af2825bd413',
 )
+REVIEWED_ARGON_CACHE_REFRESH = (
+    REVIEWED_THEME_REFRESH[1],
+    'fe16fb07db040a2f4d9fdac121ee2dab14460d9913d125122b1125d3bf64d79d',
+)
 
 
 def allowed_delta(previous, current):
@@ -22,7 +26,7 @@ def allowed_delta(previous, current):
                      if previous.get(name) != current.get(name))
     for name in changed:
         if name == 'scripts/theme_customizations.py' and (
-                previous.get(name), current.get(name)) == REVIEWED_THEME_REFRESH:
+                previous.get(name), current.get(name)) in (REVIEWED_THEME_REFRESH, REVIEWED_ARGON_CACHE_REFRESH):
             continue
         if name.startswith(('package/', 'files/')) or name == 'config.seed':
             continue

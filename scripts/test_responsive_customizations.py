@@ -77,6 +77,23 @@ class ResponsiveCustomizationTests(unittest.TestCase):
             self.assertIn('cbi-table-scroll', target.read_text(encoding='utf-8'))
             self.assertEqual(unrelated.read_text(encoding='utf-8'), 'unrelated source')
 
+    def test_argon_cache_key_survives_luci_template_version_expansion(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            css = root / 'cascade.css'
+            css.write_text('.original {color:blue}\n', encoding='utf-8')
+            header = root / 'header.ut'
+            directive = '{# ?v=PKG_VERSION #}'
+            header.write_text('<link href="{{ media }}/css/cascade.css' + directive + '">',
+                              encoding='utf-8')
+            for extra in ('', '', '.new-rule {color:red}\n'):
+                if extra:
+                    css.write_text(css.read_text(encoding='utf-8') + extra, encoding='utf-8')
+                customize_theme(root)
+                key = hashlib.sha256(css.read_bytes()).hexdigest()[:12]
+                built = header.read_text(encoding='utf-8').replace(directive, '?v=2.4.6')
+                self.assertEqual(built, '<link href="{{ media }}/css/cascade.css?v=2.4.6-router-css-' + key + '">')
+
     def test_theme_migrates_withdrawn_rules_without_losing_other_styles(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

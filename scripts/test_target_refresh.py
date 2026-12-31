@@ -1,8 +1,16 @@
 import unittest
-from refresh_target import allowed_delta, REVIEWED_THEME_REFRESH
+from refresh_target import allowed_delta, REVIEWED_THEME_REFRESH, REVIEWED_ARGON_CACHE_REFRESH
 
 
 class TargetRefreshBoundaryTests(unittest.TestCase):
+    def test_argon_key_change_requires_exact_previous_and_new_inputs(self):
+        name = 'scripts/theme_customizations.py'
+        old, new = REVIEWED_ARGON_CACHE_REFRESH
+        self.assertEqual(allowed_delta({name: old}, {name: new}), [name])
+        for previous, current in [(new, old), ('unreviewed', new), (old, 'unreviewed')]:
+            with self.subTest(previous=previous, current=current), self.assertRaises(RuntimeError):
+                allowed_delta({name: previous}, {name: current})
+
     def test_only_the_reviewed_theme_digest_pair_is_accepted(self):
         name = 'scripts/theme_customizations.py'
         old, new = REVIEWED_THEME_REFRESH

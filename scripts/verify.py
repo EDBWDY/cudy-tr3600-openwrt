@@ -3,6 +3,7 @@
 import hashlib
 import json
 import lzma
+import re
 import shutil
 import subprocess
 import tarfile
@@ -178,6 +179,11 @@ cone = (rootfs / 'etc/config/turboacc').read_text()
 for expected in ["option fullcone '0'", "option fullcone_protocol 'udp'", "option fullcone_tcp '0'", "option wed_enable '0'"]:
     if expected not in cone:
         raise RuntimeError('Unsafe acceleration first-boot default: ' + expected)
+argon_css = rootfs / 'www/luci-static/argon/css/cascade.css'
+argon_header = rootfs / 'usr/share/ucode/luci/template/themes/argon/header.ut'
+css_key = hashlib.sha256(argon_css.read_bytes()).hexdigest()[:12]
+if not re.search(r'css/cascade\.css\?v=[^"\s]+-router-css-' + css_key + '"', argon_header.read_text()):
+    raise RuntimeError('Installed Argon stylesheet and header cache key do not match')
 installed_port=json.loads((rootfs/'usr/share/turboacc/port-manifest.json').read_text())
 compiled_port=json.loads((SRC/'acceleration-port-manifest.json').read_text())
 if installed_port != compiled_port or installed_port['hardware_runtime_verified']:
